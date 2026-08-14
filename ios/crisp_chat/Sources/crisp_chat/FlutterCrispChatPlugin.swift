@@ -1,5 +1,6 @@
 import Flutter
 import UIKit
+import UserNotifications
 #if CRISP_WEBRTC
 import CrispWebRTC
 #else
@@ -12,6 +13,10 @@ public class FlutterCrispChatPlugin: NSObject, FlutterPlugin, UIApplicationDeleg
 
     private var channel: FlutterMethodChannel?
     private var crispConfig: CrispConfig?
+    /// Previous `UNUserNotificationCenter` delegate when this plugin replaces it.
+    /// Kept so non-Crisp notifications can be forwarded. Nil when Flutter's
+    /// `FlutterAppLifeCycleProvider` already owns the center (multiplexing via
+    /// `addApplicationDelegate` — see firebase_messaging).
     private weak var previousNotificationDelegate: UNUserNotificationCenterDelegate?
 
     /// Tokens for the currently-registered Crisp SDK event callbacks (see
@@ -36,9 +41,24 @@ public class FlutterCrispChatPlugin: NSObject, FlutterPlugin, UIApplicationDeleg
         registrar.addMethodCallDelegate(instance, channel: channel)
         registrar.addApplicationDelegate(instance)
 
+        // Decide whether to replace the existing UNUserNotificationCenter delegate.
+        // If the current delegate is Flutter's lifecycle provider (which multiplexes
+        // notifications to all registered plugins via addApplicationDelegate), do not
+        // replace it — forwarding to that provider would recurse and overflow the stack
+        // (same pattern as firebase_messaging). Otherwise, replace and forward non-Crisp
+        // notifications to the previous delegate.
+        // See https://github.com/alamin-karno/flutter-crisp-chat/pull/78
         let notificationCenter = UNUserNotificationCenter.current()
-        instance.previousNotificationDelegate = notificationCenter.delegate
-        notificationCenter.delegate = instance
+        var shouldReplaceDelegate = true
+        if let existingDelegate = notificationCenter.delegate,
+           let flutterProviderProtocol = NSProtocolFromString("FlutterAppLifeCycleProvider"),
+           (existingDelegate as AnyObject).conforms(to: flutterProviderProtocol) {
+            shouldReplaceDelegate = false
+        }
+        if shouldReplaceDelegate {
+            instance.previousNotificationDelegate = notificationCenter.delegate
+            notificationCenter.delegate = instance
+        }
 
         // Register for remote notifications as required by Crisp SDK
         DispatchQueue.main.async {
@@ -396,7 +416,8 @@ public class FlutterCrispChatPlugin: NSObject, FlutterPlugin, UIApplicationDeleg
     }
 
     /// Handles incoming notifications and checks if they are Crisp notifications.
-    /// If they are, they are processed by the Crisp SDK.
+    /// If they are, they are processed by the Crisp SDK. Non-Crisp notifications are
+    /// forwarded to the previous delegate, or shown in the foreground by default.
     public func userNotificationCenter(_ center: UNUserNotificationCenter,
                                        willPresent notification: UNNotification,
                                        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
@@ -413,21 +434,29 @@ public class FlutterCrispChatPlugin: NSObject, FlutterPlugin, UIApplicationDeleg
             } else {
                 completionHandler([.alert, .sound])
             }
+            return
+        }
+
+        #if DEBUG
+        print("[CrispPlugin] Non-Crisp notification in willPresent")
+        #endif
+        // Forward to previous delegate if it implements this method
+        if let previousNotificationDelegate = previousNotificationDelegate,
+           previousNotificationDelegate !== self,
+           previousNotificationDelegate.responds(to: #selector(userNotificationCenter(_:willPresent:withCompletionHandler:))) {
+            previousNotificationDelegate.userNotificationCenter?(
+                center,
+                willPresent: notification,
+                withCompletionHandler: completionHandler
+            )
+            return
+        }
+
+        // Default: show non-Crisp notifications in the foreground (do not swallow them)
+        if #available(iOS 14.0, *) {
+            completionHandler([.banner, .sound])
         } else {
-            #if DEBUG
-            print("[CrispPlugin] Non-Crisp notification in willPresent")
-            #endif
-            if let previousNotificationDelegate = previousNotificationDelegate,
-               previousNotificationDelegate !== self,
-               previousNotificationDelegate.responds(to: #selector(userNotificationCenter(_:willPresent:withCompletionHandler:))) {
-                previousNotificationDelegate.userNotificationCenter?(
-                    center,
-                    willPresent: notification,
-                    withCompletionHandler: completionHandler
-                )
-            } else {
-                completionHandler([])
-            }
+            completionHandler([.alert, .sound])
         }
     }
 
@@ -448,21 +477,25 @@ public class FlutterCrispChatPlugin: NSObject, FlutterPlugin, UIApplicationDeleg
             DispatchQueue.main.async { [weak self] in
                 self?.openChatWhenActive()
             }
-        } else {
-            #if DEBUG
-            print("[CrispPlugin] Non-Crisp notification tapped")
-            #endif
-            if let previousNotificationDelegate = previousNotificationDelegate,
-               previousNotificationDelegate !== self,
-               previousNotificationDelegate.responds(to: #selector(userNotificationCenter(_:didReceive:withCompletionHandler:))) {
-                previousNotificationDelegate.userNotificationCenter?(
-                    center,
-                    didReceive: response,
-                    withCompletionHandler: completionHandler
-                )
-                return
-            }
+            completionHandler()
+            return
         }
+
+        #if DEBUG
+        print("[CrispPlugin] Non-Crisp notification tapped")
+        #endif
+        // Forward to previous delegate if it implements this method
+        if let previousNotificationDelegate = previousNotificationDelegate,
+           previousNotificationDelegate !== self,
+           previousNotificationDelegate.responds(to: #selector(userNotificationCenter(_:didReceive:withCompletionHandler:))) {
+            previousNotificationDelegate.userNotificationCenter?(
+                center,
+                didReceive: response,
+                withCompletionHandler: completionHandler
+            )
+            return
+        }
+
         completionHandler()
     }
 }
